@@ -1,10 +1,16 @@
 # SBOM generation (CRA)
 
-Every release creates a CycloneDX SBOM `sbom.cdx.json` in the **project folder**
-and commits it as part of the `[release] <project> <version>` commit:
+Every release creates the CycloneDX SBOMs of a project in the folder `sboms/`
+of the **project folder** and commits them as part of the
+`[release] <project> <version>` commit:
 
 - single repo: repository root
 - multirepo: the sub-project folder containing `VERSION`
+
+There is one self-contained SBOM per shipped product, `sboms/<product>.cdx.json`
+(e.g. one per hardware for firmware). `.syft.yaml` and `sbom-config.yaml` stay
+in the project folder itself. A `sbom.cdx.json` directly in the project folder
+(old layout) fails the step.
 
 The step "Generate SBOM" of the job "Create PR" in
 `.github/workflows/release-actions.yml` runs after `apply-version` and before the
@@ -16,8 +22,8 @@ What happens depends on the project folder:
 
 | project folder contains                  | behaviour                                              |
 |------------------------------------------|--------------------------------------------------------|
-| `.syft.yaml`                             | **Variant 1**: SBOM is generated centrally             |
-| no `.syft.yaml`, but `sbom.cdx.json`     | **Variant 2**: SBOM written by `apply-version` is finalized and validated |
+| `.syft.yaml`                             | **Variant 1**: `sboms/<project-name>.cdx.json` is generated centrally |
+| no `.syft.yaml`, but `sboms/*.cdx.json`  | **Variant 2**: SBOMs written by `apply-version` are finalized and validated |
 | neither                                  | notice in the log, no SBOM                             |
 
 A failing SBOM step fails the release (the release branch is deleted, as for a
@@ -26,7 +32,9 @@ failing `apply-version`).
 ## Variant 1: central generation
 
 `.syft.yaml` is a plain [Syft configuration](https://github.com/anchore/syft/wiki/configuration)
-(it may be empty) and switches central generation on. Syft does **not** scan the
+(it may be empty) and switches central generation on. It writes exactly one
+SBOM, named after the project (release-context output `project-name`); other
+`*.cdx.json` files in `sboms/` fail the step. Syft does **not** scan the
 whole folder: a folder scan would also list build tools (Inno Setup, fastlane gems,
 GitHub Actions, test tools, ...). Only these inputs are scanned and merged:
 
@@ -101,27 +109,32 @@ image that is built, and the same commit always gives the same SBOM.
 
 ## Variant 2: SBOM from `apply-version`
 
-Projects that cannot be covered by Variant 1 (e.g. firmware) write
-`sbom.cdx.json` (CycloneDX JSON 1.5 or 1.6) themselves in `apply-version`. The
-step only finalizes and validates it.
+Projects that cannot be covered by Variant 1 (e.g. firmware) write their SBOMs
+(CycloneDX JSON 1.5 or 1.6) themselves in `apply-version`, one
+`sboms/<product>.cdx.json` per shipped product (e.g. per hardware). The step
+finalizes and validates every `sboms/*.cdx.json` in place. The product name is
+taken from `metadata.component.name` written by the project, otherwise from the
+file name.
 
 ## Finalize (both variants)
 
-- `metadata.component` gets the project name and release version
+- `metadata.component` gets the product name (Variant 1: project name) and the
+  release version
 - `serialNumber` and `metadata.timestamp` are removed
 - bom-refs are derived from the content (purl, otherwise type/name/version/hash),
   duplicates are merged, components and dependencies are sorted
 - license ids unknown to the vendored SPDX list are kept as license names
 - validation against the vendored CycloneDX JSON schema plus bom-ref consistency
 
-The same input always gives a byte-identical `sbom.cdx.json`.
+The same input always gives a byte-identical SBOM.
 
 ## SBOM requirements
 
 - list only what is **shipped** to customers (no build, test or dev tools)
 - components carry a purl and, where possible, a CPE, so Grype can match them
 - deterministic: no timestamps or random ids, stable order
-- valid CycloneDX JSON (1.5 or 1.6), `metadata.component` = project and version
+- valid CycloneDX JSON (1.5 or 1.6), `metadata.component` = product and version
+- self-contained: one SBOM per product, no references to other SBOMs
 
 ## Running locally
 
@@ -133,7 +146,7 @@ PYTHONPATH=<ci-scripts> uv run --no-project --no-config --python 3.10 \
   python -m sbom.generate_sbom <project folder> --name <project-name> --version <version>
 ```
 
-Check the result with `grype sbom:<project folder>/sbom.cdx.json`.
+Check the result with `grype sbom:<project folder>/sboms/<product>.cdx.json`.
 
 ## Files
 

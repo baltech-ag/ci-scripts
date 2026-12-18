@@ -168,7 +168,7 @@ jobs:
           SYFT: ${{ steps.syft.outputs.cmd }}
           PYTHONPATH: ci-scripts
         run: |
-          # writes <project folder>/sbom.cdx.json, see ci-scripts/sbom/README.md
+          # writes/finalizes <project folder>/sboms/*.cdx.json, see ci-scripts/sbom/README.md
           uv run --no-project --no-config --python 3.10 --with-requirements ci-scripts/sbom/requirements.txt \
             python -m sbom.generate_sbom "$(dirname "${{ needs.release-context.outputs.version-file }}")" \
             --name="${{ needs.release-context.outputs.project-name }}" \
