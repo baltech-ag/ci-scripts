@@ -119,6 +119,22 @@ jobs:
         run: |
           git config user.name "${{ github.actor }}"
           git config user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
+      - name: Checkout ci-scripts repository
+        uses: actions/checkout@v7
+        with:
+          repository: baltech-ag/ci-scripts
+          ref: ${{ inputs.ci-scripts-ref }}
+          path: ci-scripts
+      - name: Keep ci-scripts out of the release commit
+        shell: bash
+        run: echo "/ci-scripts/" >> .git/info/exclude
+      - name: Install Syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@v0
+        with:
+          syft-version: v1.58.0
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.4.2
       - name: Setup Python
         uses: actions/setup-python@v7
         with:
@@ -146,7 +162,20 @@ jobs:
           else
               tox -v -v -- apply-version --version="${{ needs.release-context.outputs.version }}" --sub-project="${{ needs.release-context.outputs.project-name }}"
           fi
-          
+      - name: Generate SBOM
+        shell: bash
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+          PYTHONPATH: ci-scripts
+        run: |
+          # writes <project folder>/sbom.cdx.json, see ci-scripts/sbom/README.md
+          uv run --no-project --no-config --python 3.10 --with-requirements ci-scripts/sbom/requirements.txt \
+            python -m sbom.generate_sbom "$(dirname "${{ needs.release-context.outputs.version-file }}")" \
+            --name="${{ needs.release-context.outputs.project-name }}" \
+            --version="${{ needs.release-context.outputs.version }}"
+      - name: Commit and push release
+        shell: bash
+        run: |
           git add --all
           git commit -m"[release] ${{ needs.release-context.outputs.project-name }} ${{ needs.release-context.outputs.version }}"
           git push origin ${{ github.ref_name }}
