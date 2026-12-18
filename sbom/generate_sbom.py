@@ -1,12 +1,13 @@
-"""Generates ``<project folder>/sbom.cdx.json`` for a release (see sbom/README.md).
+"""Generates/finalizes the SBOMs in ``<project folder>/sboms/`` for a release (see sbom/README.md).
 
 Usage::
 
     python -m sbom.generate_sbom <project-dir> --name <project-name> --version <version> [--syft <path>]
 
-Variant 1: ``.syft.yaml`` exists -> scan only the defined inputs centrally.
-Variant 2: no ``.syft.yaml`` but ``sbom.cdx.json`` exists (written by
-apply-version) -> only finalize and validate it.
+Variant 1: ``.syft.yaml`` exists -> scan only the defined inputs centrally and
+write ``sboms/<project-name>.cdx.json``.
+Variant 2: no ``.syft.yaml`` but ``sboms/*.cdx.json`` exist (written by
+apply-version, e.g. one per hardware) -> only finalize and validate each of them.
 Otherwise nothing is done.
 """
 from __future__ import annotations
@@ -28,7 +29,9 @@ from sbom.syft import Part, Syft, find_syft
 from sbom.validate import validate
 
 SYFT_CONFIG = ".syft.yaml"
-SBOM_FILE = "sbom.cdx.json"
+SBOM_DIR = "sboms"
+SBOM_SUFFIX = ".cdx.json"
+LEGACY_SBOM_FILE = "sbom.cdx.json"
 SKIP_DIRS = {"node_modules", "venv", "__pycache__"}
 
 
@@ -99,32 +102,60 @@ def collect_parts(syft: Syft, project_dir: Path, config: SbomConfig) -> list[Par
     return parts
 
 
-def generate(project_dir: Path, name: str, version: str, syft_path: str | None) -> Path | None:
+def _finalize_and_write(doc: dict, name: str, version: str, output: Path) -> None:
+    doc = finalize(doc, name, version)
+    try:
+        validate(doc)
+    except SbomError as exc:
+        raise SbomError(f"{SBOM_DIR}/{output.name}: {exc}") from exc
+    write(doc, output)
+    log(f"Wrote {SBOM_DIR}/{output.name} ({len(doc.get('components', []))} components, "
+        f"CycloneDX {doc['specVersion']})")
+
+
+def _product_name(doc: dict, path: Path) -> str:
+    """Name written by the project into metadata.component, else the file name."""
+    component = doc.get("metadata", {}).get("component") or {}
+    name = component.get("name")
+    return name if isinstance(name, str) and name else path.name[:-len(SBOM_SUFFIX)]
+
+
+def generate(project_dir: Path, name: str, version: str, syft_path: str | None) -> list[Path]:
     project_dir = project_dir.resolve()
     if not project_dir.is_dir():
         raise SbomError(f"project folder {project_dir} does not exist")
-    output = project_dir / SBOM_FILE
+    sbom_dir = project_dir / SBOM_DIR
     syft_config = project_dir / SYFT_CONFIG
+    if (project_dir / LEGACY_SBOM_FILE).is_file():
+        raise SbomError(f"{LEGACY_SBOM_FILE} in the project folder is no longer supported, "
+                        f"SBOMs are expected in {SBOM_DIR}/*{SBOM_SUFFIX}")
+    existing = sorted(sbom_dir.glob(f"*{SBOM_SUFFIX}")) if sbom_dir.is_dir() else []
 
     if syft_config.is_file():
+        output = sbom_dir / f"{name}{SBOM_SUFFIX}"
+        others = [p.name for p in existing if p != output]
+        if others:
+            raise SbomError(f"{SYFT_CONFIG} generates {SBOM_DIR}/{output.name}, but {SBOM_DIR}/ also contains "
+                            f"{', '.join(others)} (do not mix central generation with project-written SBOMs)")
         log(f"Variant 1: {SYFT_CONFIG} found, generating SBOM centrally for {name} {version}")
         config = load_config(project_dir)
         syft = Syft(find_syft(syft_path), syft_config)
         doc = merge(collect_parts(syft, project_dir, config))
-    elif (project_dir / CONFIG_FILE).is_file():
+        sbom_dir.mkdir(exist_ok=True)
+        _finalize_and_write(doc, name, version, output)
+        return [output]
+    if (project_dir / CONFIG_FILE).is_file():
         raise SbomError(f"{CONFIG_FILE} is only used together with {SYFT_CONFIG}, which is missing")
-    elif output.is_file():
-        log(f"Variant 2: {SBOM_FILE} provided by the project, finalizing it for {name} {version}")
-        doc = read(output)
-    else:
-        notice(f"No SBOM generated: neither {SYFT_CONFIG} nor {SBOM_FILE} in {project_dir.name or project_dir}")
-        return None
-
-    doc = finalize(doc, name, version)
-    validate(doc)
-    write(doc, output)
-    log(f"Wrote {output} ({len(doc.get('components', []))} components, CycloneDX {doc['specVersion']})")
-    return output
+    if existing:
+        log(f"Variant 2: {len(existing)} SBOM(s) provided by the project in {SBOM_DIR}/, "
+            f"finalizing them for version {version}")
+        for path in existing:
+            doc = read(path)
+            _finalize_and_write(doc, _product_name(doc, path), version, path)
+        return existing
+    notice(f"No SBOM generated: neither {SYFT_CONFIG} nor {SBOM_DIR}/*{SBOM_SUFFIX} "
+           f"in {project_dir.name or project_dir}")
+    return []
 
 
 def main(argv: list[str] | None = None) -> int:
