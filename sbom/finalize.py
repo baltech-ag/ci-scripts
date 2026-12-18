@@ -1,6 +1,6 @@
 """Merging partial SBOMs and making the result deterministic.
 
-Same input -> byte-identical ``sbom.cdx.json``: serialNumber and timestamp
+Same input -> byte-identical ``sboms/*.cdx.json``: serialNumber and timestamp
 are removed, bom-refs are derived from the component content (purl, or
 type/name/version/hash) instead of tool-generated ids, duplicates are merged
 and every list is sorted.
