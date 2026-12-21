@@ -287,3 +287,28 @@ def test_sbom_config_product_block_is_validated(tmp_path, block, message):
     (tmp_path / "sbom-config.yaml").write_text("product:\n  " + block + "\n", encoding="utf-8")
     with pytest.raises(SbomError, match=message):
         load_config(tmp_path)
+
+
+def test_a_product_id_used_twice_fails(project):
+    write(project, {"fw/sbom.source.yaml": FW.replace("id: firmware", "id: app")})
+    with pytest.raises(SbomError, match="product id 'app' is used by app/sbom.source.yaml and fw/sbom.source.yaml"):
+        run(project, check_only=True)
+
+
+def test_an_optional_pin_group_that_does_not_match_is_left_out(project):
+    write(project, {"core/sbom.source.yaml": CORE.replace(
+        "pattern: '^(\\S+)'", "pattern: '^(\\d+)\\.(\\d+)\\.(\\d+)(-rc\\d+)?'")})
+    run(project, check_only=True)  # 3.0.2 without -rc: no AttributeError, still 3.0.2
+
+
+def test_a_pin_whose_groups_all_miss_fails_cleanly(project):
+    write(project, {"core/sbom.source.yaml": CORE.replace("pattern: '^(\\S+)'", "pattern: '^(x)?3'")})
+    with pytest.raises(SbomError, match="none of its groups"):
+        run(project, check_only=True)
+
+
+def test_a_part_has_no_own_purl(project):
+    write(project, {"core/sbom.source.yaml": CORE.replace(
+        "      description: Shared core.\n", "      description: Shared core.\n      purl: pkg:pypi/core@1.0\n")})
+    with pytest.raises(SbomError, match="unknown key"):
+        run(project, check_only=True)
