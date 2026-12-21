@@ -6,9 +6,13 @@ Usage::
 
 Variant 1: ``.syft.yaml`` exists -> scan only the defined inputs centrally and
 write ``sboms/<project-name>.cdx.json``.
-Variant 2: no ``.syft.yaml`` but ``sboms/*.cdx.json`` exist (written by
-apply-version, e.g. one per hardware) -> only finalize and validate each of them.
+Variant 2: ``sbom.source.yaml`` files exist (hand-kept component lists) -> check
+them against the build's pins and write ``sboms/<product-id>.cdx.json`` per product.
+Variant 3: neither, but ``sboms/*.cdx.json`` exist (written by apply-version,
+e.g. one per hardware) -> only finalize and validate each of them.
 Otherwise nothing is done.
+
+``--check`` only validates (Variant 2: lists and pins) and writes nothing.
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ from sbom.finalize import finalize, merge, read, write
 from sbom.npm import NpmLock, check_names, scan_npm_lock
 from sbom.python_deps import scan_uv_lock
 from sbom.python_runtime import python_runtime, runtime_version
+from sbom.source_yaml import SOURCE_FILE, load_project
 from sbom.syft import Part, Syft, find_syft
 from sbom.validate import validate
 
@@ -120,7 +125,16 @@ def _product_name(doc: dict, path: Path) -> str:
     return name if isinstance(name, str) and name else path.name[:-len(SBOM_SUFFIX)]
 
 
-def generate(project_dir: Path, name: str, version: str, syft_path: str | None) -> list[Path]:
+def _check_no_others(existing: list[Path], outputs: list[Path], producer: str) -> None:
+    others = [p.name for p in existing if p not in outputs]
+    if others:
+        raise SbomError(f"{producer} generates {', '.join(SBOM_DIR + '/' + p.name for p in outputs)}, but "
+                        f"{SBOM_DIR}/ also contains {', '.join(others)} (do not mix generated and "
+                        f"project-written SBOMs; delete stale ones)")
+
+
+def generate(project_dir: Path, name: str, version: str, syft_path: str | None,
+             check_only: bool = False) -> list[Path]:
     project_dir = project_dir.resolve()
     if not project_dir.is_dir():
         raise SbomError(f"project folder {project_dir} does not exist")
@@ -130,15 +144,19 @@ def generate(project_dir: Path, name: str, version: str, syft_path: str | None) 
         raise SbomError(f"{LEGACY_SBOM_FILE} in the project folder is no longer supported, "
                         f"SBOMs are expected in {SBOM_DIR}/*{SBOM_SUFFIX}")
     existing = sorted(sbom_dir.glob(f"*{SBOM_SUFFIX}")) if sbom_dir.is_dir() else []
+    source_files = find_files(project_dir, SOURCE_FILE)
 
     if syft_config.is_file():
+        if source_files:
+            raise SbomError(f"{SYFT_CONFIG} and {SOURCE_FILE} exclude each other, found both "
+                            f"({', '.join(p.relative_to(project_dir).as_posix() for p in source_files)})")
         output = sbom_dir / f"{name}{SBOM_SUFFIX}"
-        others = [p.name for p in existing if p != output]
-        if others:
-            raise SbomError(f"{SYFT_CONFIG} generates {SBOM_DIR}/{output.name}, but {SBOM_DIR}/ also contains "
-                            f"{', '.join(others)} (do not mix central generation with project-written SBOMs)")
-        log(f"Variant 1: {SYFT_CONFIG} found, generating SBOM centrally for {name} {version}")
+        _check_no_others(existing, [output], SYFT_CONFIG)
         config = load_config(project_dir)
+        if check_only:
+            log(f"Variant 1: {SYFT_CONFIG} found, {CONFIG_FILE} is valid (nothing else to check)")
+            return []
+        log(f"Variant 1: {SYFT_CONFIG} found, generating SBOM centrally for {name} {version}")
         syft = Syft(find_syft(syft_path), syft_config)
         doc = merge(collect_parts(syft, project_dir, config))
         sbom_dir.mkdir(exist_ok=True)
@@ -146,14 +164,33 @@ def generate(project_dir: Path, name: str, version: str, syft_path: str | None) 
         return [output]
     if (project_dir / CONFIG_FILE).is_file():
         raise SbomError(f"{CONFIG_FILE} is only used together with {SYFT_CONFIG}, which is missing")
+    if source_files:
+        log(f"Variant 2: {len(source_files)} {SOURCE_FILE} file(s) found")
+        project = load_project(project_dir, source_files)
+        problems = project.check()
+        if problems:
+            raise SbomError(f"{SOURCE_FILE} out of date with the build:\n  " + "\n  ".join(problems))
+        outputs = [sbom_dir / f"{p.product.id}{SBOM_SUFFIX}" for p in project.products]
+        _check_no_others(existing, outputs, SOURCE_FILE)
+        if check_only:
+            log(f"{SOURCE_FILE} files match the build's pins")
+            return []
+        sbom_dir.mkdir(exist_ok=True)
+        for product, output in zip(project.products, outputs):
+            doc, product_name, product_version = project.render(product, version)
+            _finalize_and_write(doc, product_name, product_version, output)
+        return outputs
     if existing:
-        log(f"Variant 2: {len(existing)} SBOM(s) provided by the project in {SBOM_DIR}/, "
+        if check_only:
+            log(f"Variant 3: {len(existing)} SBOM(s) provided by the project, nothing to check before release")
+            return []
+        log(f"Variant 3: {len(existing)} SBOM(s) provided by the project in {SBOM_DIR}/, "
             f"finalizing them for version {version}")
         for path in existing:
             doc = read(path)
             _finalize_and_write(doc, _product_name(doc, path), version, path)
         return existing
-    notice(f"No SBOM generated: neither {SYFT_CONFIG} nor {SBOM_DIR}/*{SBOM_SUFFIX} "
+    notice(f"No SBOM generated: neither {SYFT_CONFIG}, {SOURCE_FILE} nor {SBOM_DIR}/*{SBOM_SUFFIX} "
            f"in {project_dir.name or project_dir}")
     return []
 
@@ -164,11 +201,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--name", required=True, help="project name (release-context output project-name)")
     parser.add_argument("--version", required=True, help="release version (release-context output version)")
     parser.add_argument("--syft", help="path of the Syft executable (default: $SYFT or syft on PATH)")
+    parser.add_argument("--check", action="store_true",
+                        help="only validate (component lists and their pins), write nothing")
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="backslashreplace")
     try:
-        generate(args.project_dir, args.name, args.version, args.syft)
+        generate(args.project_dir, args.name, args.version, args.syft, args.check)
     except SbomError as exc:
         if os.environ.get("GITHUB_ACTIONS"):
             message = str(exc).replace("%", "%25").replace("\r", "").replace("\n", "%0A")
