@@ -1,0 +1,42 @@
+# Checks the hand-kept SBOM component lists (sbom.source.yaml) of every project
+# folder against the build's pins, so a dependency change that forgets its list
+# fails the pull request instead of the release. See sbom/README.md.
+on:
+  workflow_call:
+jobs:
+  sbom-check:
+    name: Check SBOM component lists
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Checkout ci-scripts repository
+        uses: actions/checkout@v7
+        with:
+          repository: baltech-ag/ci-scripts
+          path: ci-scripts
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.4.2
+      - name: Check sbom.source.yaml files
+        shell: bash
+        env:
+          PYTHONPATH: ci-scripts
+        run: |
+          if ! git ls-files | grep -q 'sbom\.source\.yaml$'; then
+            echo "No sbom.source.yaml in this repository, nothing to check"
+            exit 0
+          fi
+          # project folders: the repository root and every sub-project (folder with VERSION)
+          { echo .; git ls-files | grep -E '(^|/)VERSION$' | xargs -r -n1 dirname; } | sort -u |
+          while read -r dir; do
+            [ "$dir" = "." ] || git ls-files "$dir" | grep -q 'sbom\.source\.yaml$' || continue
+            echo "::group::$dir"
+            uv run --no-project --no-config --python 3.10 --with-requirements ci-scripts/sbom/requirements.txt \
+              python -m sbom.generate_sbom "$dir" --name="$(basename "$(realpath "$dir")")" --version=0.0.0 --check \
+              || echo "$dir" >> failed.txt
+            echo "::endgroup::"
+          done
+          if [ -f failed.txt ]; then
+            echo "::error title=SBOM::component lists out of date in: $(tr '\n' ' ' < failed.txt)"
+            exit 1
+          fi

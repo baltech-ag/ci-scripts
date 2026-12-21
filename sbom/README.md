@@ -8,8 +8,8 @@ of the **project folder** and commits them as part of the
 - multirepo: the sub-project folder containing `VERSION`
 
 There is one self-contained SBOM per shipped product, `sboms/<product>.cdx.json`
-(e.g. one per hardware for firmware). `.syft.yaml` and `sbom-config.yaml` stay
-in the project folder itself. A `sbom.cdx.json` directly in the project folder
+(e.g. one per hardware for firmware). `.syft.yaml`, `sbom-config.yaml` and
+`sbom.source.yaml` stay in the project folder (or below it) itself. A `sbom.cdx.json` directly in the project folder
 (old layout) fails the step.
 
 The step "Generate SBOM" of the job "Create PR" in
@@ -22,9 +22,14 @@ What happens depends on the project folder:
 
 | project folder contains                  | behaviour                                              |
 |------------------------------------------|--------------------------------------------------------|
-| `.syft.yaml`                             | **Variant 1**: `sboms/<project-name>.cdx.json` is generated centrally |
-| no `.syft.yaml`, but `sboms/*.cdx.json`  | **Variant 2**: SBOMs written by `apply-version` are finalized and validated |
-| neither                                  | notice in the log, no SBOM                             |
+| `.syft.yaml`                             | **Variant 1**: `sboms/<project-name>.cdx.json` is generated centrally with Syft |
+| `sbom.source.yaml` (in it or below)      | **Variant 2**: `sboms/<product-id>.cdx.json` per product is generated from hand-kept component lists |
+| none of them, but `sboms/*.cdx.json`     | **Variant 3**: SBOMs written by `apply-version` are finalized and validated |
+| nothing of that                          | notice in the log, no SBOM                             |
+
+`.syft.yaml` together with `sbom.source.yaml` fails the step. In Variants 1 and 2,
+any other `*.cdx.json` in `sboms/` fails the step, too (stale or project-written
+SBOMs must not mix with generated ones).
 
 A failing SBOM step fails the release (the release branch is deleted, as for a
 failing `apply-version`).
@@ -107,19 +112,96 @@ FROM python:3.13.11-slim-trixie@sha256:2b9c9803c6a287cafa0a8c917211dddd23dcd2016
 The digest is read from the Dockerfile; the SBOM therefore describes exactly the
 image that is built, and the same commit always gives the same SBOM.
 
-## Variant 2: SBOM from `apply-version`
+## Variant 2: hand-kept component lists (`sbom.source.yaml`)
 
-Projects that cannot be covered by Variant 1 (e.g. firmware) write their SBOMs
+For projects whose shipped third-party code carries no package metadata a scanner
+could find (vendored C sources, firmware modules, prebuilt DLLs, a Python 2.7
+runtime bundled by py2exe, ...). Every folder that brings third-party code into a
+product keeps the list of that code beside it in `sbom.source.yaml`; ci-scripts
+searches the project folder for these files (like the lock files of Variant 1)
+and writes one SBOM per product. The project contains no SBOM code of its own.
+
+```yaml
+product:                  # this folder is the root of a product -> sboms/<id>.cdx.json
+  id: firmware
+  name: Ethernet Converter Firmware
+  type: firmware          # application | library | firmware
+  supplier: Baltech AG    # default
+  version:                # optional; default: the release version
+    file: bindings/baltech_sdk.release.json
+    pattern: '"versions": \{[^}]*"c": "([^"]+)"'
+  depends-on: [bindings/python/brp_lib]   # optional: shipped by the product only, not by the part below
+
+part:                     # our own code in this folder, shipped by other products
+  name: ifconverter-core
+  description: Shared core of the Ethernet Converter products.
+  version-file: VERSION   # optional; default: the version of the product shipping it
+  license: MIT            # optional
+  purl: ...               # optional; default pkg:generic/baltech/<name>@<version>
+
+depends-on:               # folders whose lists this product/part ships, too
+  - ifconverter
+
+vendored: brp_lib/thirdparty   # optional: every sub-folder must contain a file some pin names
+
+python-package: true      # optional: the runtime dependencies of the pyproject.toml beside
+                          # this file must be exactly its pkg:pypi components
+
+components:
+  - name: miniz
+    version: 3.0.2        # strings only, quote numbers ("214")
+    commit: ...           # optional, if the version is a commit or the purl names one
+    type: library         # any CycloneDX type except operating-system; default library
+    supplier: Rich Geldreich
+    license: MIT          # SPDX id or expression, or instead: license-name: <free text>
+    purl: pkg:github/richgel999/miniz@3.0.2
+    cpe: cpe:2.3:a:miniz_project:miniz:3.0.2:*:*:*:*:*:*:*
+    description: ZIP/deflate library.   # optional
+    website: https://...  # optional, becomes an externalReference
+    patches: zephyr/patches/zephyr      # optional folder of *.patch, becomes pedigree
+    pins:                 # where the build pins the version
+      - file: tasks.py
+        pattern: '^MINIZ_VERSION = "([^"]+)"'
+        value: ...        # optional: expected value if it is not the version/commit
+```
+
+Paths are relative to the project folder. In `depends-on`, a folder **with**
+`part` becomes a component of its own in the dependency tree (depending on its
+components); a folder **without** `part` is merged into the one depending on it;
+a path back to the product's own folder means the product itself (a part that is
+also shipped as product on its own is not listed in its own SBOM).
+
+Checks (they fail the release, and `--check` runs them without writing):
+
+- unknown keys, missing mandatory keys, non-string values
+- a purl that does not carry the version or commit (left behind by a bump); a CPE
+  without them, or a component with neither purl nor CPE, only gives a warning
+- a pin whose file is missing, whose pattern no longer matches, or which finds a
+  different value (numeric groups are joined with `.` and lose leading zeros)
+- a `vendored` sub-folder no pin points into, `python-package` mismatches
+- the same purl listed differently in two lists of one product, `depends-on` cycles,
+  a list no product uses, no product at all
+
+What these lists cannot check (it would need the build): whether everything the
+build compiles in is listed. Update the list in the same change as the build.
+
+The pull request check `templates/org-sbom-check.yml` (reusable workflow
+`.github/workflows/sbom-check.yml`) runs `--check` for every project folder of a
+repository, so a stale list fails the pull request instead of the release.
+
+## Variant 3: SBOM from `apply-version`
+
+Projects that cannot be covered by Variant 1 or 2 (e.g. firmware) write their SBOMs
 (CycloneDX JSON 1.5 or 1.6) themselves in `apply-version`, one
 `sboms/<product>.cdx.json` per shipped product (e.g. per hardware). The step
 finalizes and validates every `sboms/*.cdx.json` in place. The product name is
 taken from `metadata.component.name` written by the project, otherwise from the
 file name.
 
-## Finalize (both variants)
+## Finalize (all variants)
 
-- `metadata.component` gets the product name (Variant 1: project name) and the
-  release version
+- `metadata.component` gets the product name (Variant 1: project name, Variant 2:
+  `product.name`) and the version (Variant 2: the product's version)
 - `serialNumber` and `metadata.timestamp` are removed
 - bom-refs are derived from the content (purl, otherwise type/name/version/hash),
   duplicates are merged, components and dependencies are sorted
@@ -138,7 +220,8 @@ The same input always gives a byte-identical SBOM.
 
 ## Running locally
 
-Needs uv and Syft 1.58.0 (`syft` on PATH, `SYFT=<path>` or `--syft <path>`):
+Needs uv, for Variant 1 also Syft 1.58.0 (`syft` on PATH, `SYFT=<path>` or
+`--syft <path>`). `--check` only validates and writes nothing:
 
 ```shell
 PYTHONPATH=<ci-scripts> uv run --no-project --no-config --python 3.10 \
@@ -153,6 +236,8 @@ Check the result with `grype sbom:<project folder>/sboms/<product>.cdx.json`.
 | file | responsibility |
 |------|----------------|
 | `generate_sbom.py` | command line, variant detection, collecting the Variant 1 inputs |
+| `source_yaml.py` | Variant 2: loading, checking and rendering `sbom.source.yaml` |
+| `tests/` | pytest tests (Variant 2) |
 | `config.py` | loading and validating `sbom-config.yaml` |
 | `syft.py` | running Syft (file cataloging off, `.syft.yaml` as config) |
 | `python_deps.py` | `uv export` + git dependencies |
