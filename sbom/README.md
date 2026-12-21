@@ -147,7 +147,6 @@ part:                     # our own code in this folder, shipped by other produc
   description: Shared core of the Ethernet Converter products.
   version-file: VERSION   # optional; default: the version of the product shipping it
   license: MIT            # optional
-  purl: ...               # optional; default pkg:generic/baltech/<name>@<version>
 
 depends-on:               # folders whose lists this product/part ships, too
   - ifconverter
@@ -179,7 +178,8 @@ Paths are relative to the project folder. In `depends-on`, a folder **with**
 `part` becomes a component of its own in the dependency tree (depending on its
 components); a folder **without** `part` is merged into the one depending on it;
 a path back to the product's own folder means the product itself (a part that is
-also shipped as product on its own is not listed in its own SBOM).
+also shipped as product on its own is not listed in its own SBOM). A part's purl is
+always `pkg:generic/baltech/<name>@<version>`, the same in every repository.
 
 Checks (they fail the release, and `--check` runs them without writing):
 

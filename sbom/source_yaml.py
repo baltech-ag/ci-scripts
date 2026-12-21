@@ -41,7 +41,9 @@ SOURCE_FILE = "sbom.source.yaml"
 
 SOURCE_KEYS = {"product", "part", "depends-on", "components", "vendored", "python-package"}
 PRODUCT_KEYS = {"id", "name", "version", "depends-on"} | PRODUCT_INFO_KEYS
-PART_KEYS = {"name", "description", "version-file", "license", "purl"}
+# no purl: a part is always pkg:generic/baltech/<name>@<version>, so it never goes
+# stale and is named the same in every repository
+PART_KEYS = {"name", "description", "version-file", "license"}
 COMPONENT_KEYS = {
     "name", "version", "commit", "type", "supplier", "license", "license-name",
     "purl", "cpe", "description", "website", "patches", "pins",
@@ -112,7 +114,6 @@ class Part:
     description: str
     version_file: str | None
     license: str | None
-    purl: str | None
 
 
 @dataclass(frozen=True)
@@ -247,7 +248,7 @@ def load_source(project_dir: Path, directory: str) -> SourceFile:
         if "version-file" in values and not (project_dir / values["version-file"]).is_file():
             raise SbomError(f"{where}, part: version file {values['version-file']} does not exist")
         part = Part(values["name"], " ".join(values["description"].split()), values.get("version-file"),
-                    values.get("license"), values.get("purl"))
+                    values.get("license"))
 
     raw_components = data.get("components") or []
     if not isinstance(raw_components, list):
@@ -279,8 +280,14 @@ def read_pin(project_dir: Path, pin: Pin) -> str:
     match = re.search(pin.pattern, path.read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
     if match is None:
         raise SbomError(f"pattern {pin.pattern!r} no longer matches {pin.file}")
-    # numeric groups lose their padding, so `3_19_04` in a file name reads 3.19.4
-    groups = match.groups() or (match.group(0),)
+    # numeric groups lose their padding, so `3_19_04` in a file name reads 3.19.4;
+    # optional groups that did not take part in the match are left out
+    if match.groups():
+        groups = [g for g in match.groups() if g is not None]
+        if not groups:
+            raise SbomError(f"pattern {pin.pattern!r} matches {pin.file}, but none of its groups does")
+    else:
+        groups = [match.group(0)]
     return ".".join(str(int(g)) if g.isdigit() else g for g in groups)
 
 
@@ -367,7 +374,7 @@ class Project:
         for directory in nodes:
             if directory != product.directory:
                 part = self.sources[directory].part
-                part_refs[directory] = part.purl or f"pkg:generic/baltech/{part.name}@{self.part_version(part, version)}"
+                part_refs[directory] = f"pkg:generic/baltech/{part.name}@{self.part_version(part, version)}"
 
         components: dict[str, dict] = {}
         dependencies = []
@@ -453,6 +460,13 @@ class Project:
                 problems.append(str(exc))
         if not self.products:
             problems.append(f"no {SOURCE_FILE} has a 'product' section")
+        by_id: dict[str, list[str]] = {}
+        for product in self.products:
+            by_id.setdefault(product.product.id, []).append(product.where)
+        for pid, wheres in sorted(by_id.items()):
+            if len(wheres) > 1:
+                problems.append(f"product id {pid!r} is used by {' and '.join(wheres)} "
+                                f"(each product needs its own sboms/<id>.cdx.json)")
         for directory, source in sorted(self.sources.items()):
             if self.products and directory not in used:
                 problems.append(f"{source.where} is not used by any product (no 'product', no depends-on to it)")
