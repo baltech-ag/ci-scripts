@@ -90,6 +90,15 @@ binary-paths:
 
 # exact CPython version bundled into the app ("X.Y.Z", quoted), or false
 python-runtime: "3.13.16"
+
+# description of the main component (metadata.component); without it the
+# product is a plain "application" with name and version only
+product:
+  type: library            # application (default) | library | firmware
+  supplier: Baltech AG     # default
+  license: MIT             # SPDX id or expression, or instead: license-name: <free text>
+  purl: pkg:github/baltech-ag/bec2format@v{version}   # {version} = release version, mandatory in a purl
+  description: ...         # optional
 ```
 
 Names in `npm-exclude` must be root `dependencies`/`optionalDependencies`, names in
@@ -125,8 +134,9 @@ and writes one SBOM per product. The project contains no SBOM code of its own.
 product:                  # this folder is the root of a product -> sboms/<id>.cdx.json
   id: firmware
   name: Ethernet Converter Firmware
-  type: firmware          # application | library | firmware
-  supplier: Baltech AG    # default
+  # type, supplier, license / license-name, purl, description: as the product
+  # block of sbom-config.yaml (Variant 1); {version} is the product version
+  type: firmware
   version:                # optional; default: the release version
     file: bindings/baltech_sdk.release.json
     pattern: '"versions": \{[^}]*"c": "([^"]+)"'
@@ -239,6 +249,7 @@ Check the result with `grype sbom:<project folder>/sboms/<product>.cdx.json`.
 | `source_yaml.py` | Variant 2: loading, checking and rendering `sbom.source.yaml` |
 | `tests/` | pytest tests (Variant 2) |
 | `config.py` | loading and validating `sbom-config.yaml` |
+| `product.py` | the `product:` block (main component) of both config formats |
 | `syft.py` | running Syft (file cataloging off, `.syft.yaml` as config) |
 | `python_deps.py` | `uv export` + git dependencies |
 | `npm.py` | filtering `package-lock.json` along its dependency graph |

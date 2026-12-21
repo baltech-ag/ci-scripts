@@ -107,8 +107,9 @@ def collect_parts(syft: Syft, project_dir: Path, config: SbomConfig) -> list[Par
     return parts
 
 
-def _finalize_and_write(doc: dict, name: str, version: str, output: Path) -> None:
-    doc = finalize(doc, name, version)
+def _finalize_and_write(doc: dict, name: str, version: str, output: Path,
+                        root_fields: dict | None = None) -> None:
+    doc = finalize(doc, name, version, root_fields)
     try:
         validate(doc)
     except SbomError as exc:
@@ -160,7 +161,8 @@ def generate(project_dir: Path, name: str, version: str, syft_path: str | None,
         syft = Syft(find_syft(syft_path), syft_config)
         doc = merge(collect_parts(syft, project_dir, config))
         sbom_dir.mkdir(exist_ok=True)
-        _finalize_and_write(doc, name, version, output)
+        _finalize_and_write(doc, name, version, output,
+                            config.product.root_fields(version) if config.product else None)
         return [output]
     if (project_dir / CONFIG_FILE).is_file():
         raise SbomError(f"{CONFIG_FILE} is only used together with {SYFT_CONFIG}, which is missing")
@@ -178,7 +180,8 @@ def generate(project_dir: Path, name: str, version: str, syft_path: str | None,
         sbom_dir.mkdir(exist_ok=True)
         for product, output in zip(project.products, outputs):
             doc, product_name, product_version = project.render(product, version)
-            _finalize_and_write(doc, product_name, product_version, output)
+            _finalize_and_write(doc, product_name, product_version, output,
+                                product.product.info.root_fields(product_version))
         return outputs
     if existing:
         if check_only:

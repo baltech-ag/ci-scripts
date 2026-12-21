@@ -238,3 +238,52 @@ def test_syft_config_and_source_yaml_exclude_each_other(project):
     (project / ".syft.yaml").write_text("")
     with pytest.raises(SbomError, match="exclude each other"):
         run(project)
+
+
+def test_product_block_describes_the_main_component(project):
+    write(project, {"app/sbom.source.yaml": APP.replace("      type: application\n", """\
+      type: library
+      license: MIT
+      purl: pkg:github/baltech-ag/app@v{version}
+      description: The app.
+""")})
+    run(project)
+    root = load(project / "sboms/app.cdx.json")["metadata"]["component"]
+    assert root["type"] == "library"
+    assert root["purl"] == "pkg:github/baltech-ag/app@v1.2.3"
+    assert root["licenses"] == [{"license": {"id": "MIT"}}]
+    assert root["supplier"] == {"name": "Baltech AG"}
+    assert root["description"] == "The app."
+
+
+def test_sbom_config_product_block(tmp_path):
+    from sbom.config import load_config
+    from sbom.finalize import finalize
+    from sbom.finalize import merge
+    write(tmp_path, {"sbom-config.yaml": """\
+        python-runtime: false
+        product:
+          type: library
+          license: MIT
+          purl: pkg:github/baltech-ag/bec2format@v{version}
+    """})
+    config = load_config(tmp_path)
+    doc = finalize(merge([]), "bec2format", "1.4.0", config.product.root_fields("1.4.0"))
+    root = doc["metadata"]["component"]
+    assert (root["name"], root["version"], root["type"]) == ("bec2format", "1.4.0", "library")
+    assert root["purl"] == "pkg:github/baltech-ag/bec2format@v1.4.0"
+    assert root["licenses"] == [{"license": {"id": "MIT"}}]
+    assert doc["metadata"]["supplier"] == {"name": "Baltech AG"}
+
+
+@pytest.mark.parametrize("block, message", [
+    ("type: tool", "type must be one of"),
+    ("purl: pkg:github/baltech-ag/bec2format@v1.0", "must contain {version}"),
+    ("license: MIT\n  license-name: Other", "not both"),
+    ("color: red", "unknown key"),
+])
+def test_sbom_config_product_block_is_validated(tmp_path, block, message):
+    from sbom.config import load_config
+    (tmp_path / "sbom-config.yaml").write_text("product:\n  " + block + "\n", encoding="utf-8")
+    with pytest.raises(SbomError, match=message):
+        load_config(tmp_path)

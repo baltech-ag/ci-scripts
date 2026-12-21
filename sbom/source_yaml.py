@@ -29,6 +29,7 @@ from pathlib import Path
 import yaml
 
 from sbom import SbomError, warning
+from sbom.product import BALTECH, PRODUCT_INFO_KEYS, ProductInfo, licenses_of, parse_product_info
 from sbom.syft import SPEC_VERSION
 
 if sys.version_info >= (3, 11):
@@ -37,11 +38,9 @@ else:  # pragma: no cover - CI runs Python 3.10
     import tomli as tomllib
 
 SOURCE_FILE = "sbom.source.yaml"
-BALTECH = "Baltech AG"
 
 SOURCE_KEYS = {"product", "part", "depends-on", "components", "vendored", "python-package"}
-PRODUCT_KEYS = {"id", "name", "type", "supplier", "version", "depends-on"}
-PRODUCT_TYPES = {"application", "library", "firmware"}
+PRODUCT_KEYS = {"id", "name", "version", "depends-on"} | PRODUCT_INFO_KEYS
 PART_KEYS = {"name", "description", "version-file", "license", "purl"}
 COMPONENT_KEYS = {
     "name", "version", "commit", "type", "supplier", "license", "license-name",
@@ -56,7 +55,6 @@ COMPONENT_TYPES = {
     "cryptographic-asset",
 }
 PIN_KEYS = {"file", "pattern", "value"}
-SPDX_OPERATORS = re.compile(r"\s(?:AND|OR|WITH)\s")
 PRODUCT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -102,8 +100,7 @@ class Component:
 class Product:
     id: str
     name: str
-    type: str
-    supplier: str
+    info: ProductInfo  # type, supplier, license, purl, description
     version_pin: Pin | None
     # folders shipped by the product only, not by the part of the same folder
     depends_on: tuple[str, ...] = ()
@@ -232,18 +229,15 @@ def load_source(project_dir: Path, directory: str) -> SourceFile:
 
     product = None
     if "product" in data:
-        raw = _mapping(f"{where}, product", data["product"], PRODUCT_KEYS, {"id", "name", "type"})
+        raw = _mapping(f"{where}, product", data["product"], PRODUCT_KEYS, {"id", "name"})
         pid = _string(f"{where}, product", "id", raw["id"])
         if not PRODUCT_ID.match(pid):
             raise SbomError(f"{where}, product: id {pid!r} is no valid file name (letters, digits, . _ -)")
-        ptype = _string(f"{where}, product", "type", raw["type"])
-        if ptype not in PRODUCT_TYPES:
-            raise SbomError(f"{where}, product: type must be one of {', '.join(sorted(PRODUCT_TYPES))}")
         version_pin = _pin(f"{where}, product version", raw["version"]) if "version" in raw else None
         if version_pin is not None and version_pin.value is not None:
             raise SbomError(f"{where}, product version: 'value' is not allowed here")
-        product = Product(pid, _string(f"{where}, product", "name", raw["name"]), ptype,
-                          _string(f"{where}, product", "supplier", raw.get("supplier", BALTECH)), version_pin,
+        product = Product(pid, _string(f"{where}, product", "name", raw["name"]),
+                          parse_product_info(f"{where}, product", raw), version_pin,
                           _strings(f"{where}, product", "depends-on", raw["depends-on"]) if "depends-on" in raw else ())
 
     part = None
@@ -390,7 +384,7 @@ class Project:
                     "description": part.description,
                 }
                 if part.license:
-                    entry["licenses"] = _licenses(part.license, None)
+                    entry["licenses"] = licenses_of(part.license, None)
                 if ref.startswith("pkg:"):
                     entry["purl"] = ref
                 components[ref] = entry
@@ -411,12 +405,7 @@ class Project:
             "specVersion": SPEC_VERSION,
             "version": 1,
             "metadata": {
-                "component": {
-                    "type": product.product.type,
-                    "bom-ref": root_ref,
-                    "supplier": {"name": product.product.supplier},
-                },
-                "supplier": {"name": product.product.supplier},
+                "component": {"bom-ref": root_ref, **product.product.info.root_fields(version)},
             },
             "components": list(components.values()),
             "dependencies": dependencies,
@@ -433,7 +422,7 @@ class Project:
         }
         if comp.description:
             out["description"] = comp.description
-        out["licenses"] = _licenses(comp.license, comp.license_name)
+        out["licenses"] = licenses_of(comp.license, comp.license_name)
         if comp.cpe:
             out["cpe"] = comp.cpe
         if comp.purl:
@@ -532,14 +521,6 @@ def _pyproject(folder: Path) -> tuple[str, list[str]]:
     project = data.get("project", {})
     deps = [re.match(r"\s*([A-Za-z0-9_.\-]+)", d).group(1) for d in project.get("dependencies", [])]
     return _python_name(project.get("name", "")), [_python_name(d) for d in deps]
-
-
-def _licenses(license: str | None, license_name: str | None) -> list[dict]:
-    if license_name is not None:
-        return [{"license": {"name": license_name}}]
-    if SPDX_OPERATORS.search(license):
-        return [{"expression": license}]
-    return [{"license": {"id": license}}]
 
 
 def load_project(project_dir: Path, source_files: list[Path]) -> Project:

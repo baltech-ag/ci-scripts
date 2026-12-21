@@ -128,7 +128,8 @@ def _normalize_components(components: list[dict], mapping: dict[str, str], seen:
     return sorted(result, key=lambda c: c["bom-ref"])
 
 
-def finalize(doc: dict, name: str, version: str) -> dict:
+def finalize(doc: dict, name: str, version: str, root_fields: dict | None = None) -> dict:
+    """``root_fields`` (type, supplier, licenses, purl, ...) describe the main component."""
     doc = json.loads(json.dumps(doc))  # deep copy
     doc.pop("serialNumber", None)
     doc["version"] = 1
@@ -145,6 +146,10 @@ def finalize(doc: dict, name: str, version: str) -> dict:
                              "name": name, "version": version, **root}
     if metadata["component"]["type"] == "file":  # Syft's directory source
         metadata["component"]["type"] = "application"
+    if root_fields:
+        metadata["component"].update(root_fields)
+        if "supplier" in root_fields:
+            metadata["supplier"] = root_fields["supplier"]
 
     seen = {root_ref}
     doc["components"] = _normalize_components(doc.get("components", []), mapping, seen)
